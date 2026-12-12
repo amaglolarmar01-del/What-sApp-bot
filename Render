@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: whatsapp-bot
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: PHONE_NUMBER_ID
+        sync: false
+      - key: APP_SECRET
+        sync: false
+      - key: TIMEZONE
+        value: UTC
+      - key: OPEN_HOUR
+        value: "9"
+      - key: CLOSE_HOUR
+        value: "17"
+      - key: AWAY_MESSAGE
+        value: "Thanks for your message! I'm offline right now but I'll be back shortly. Please keep in touch and I'll reply as soon as I can."
