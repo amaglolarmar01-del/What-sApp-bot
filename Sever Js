@@ -1,0 +1,151 @@
+// WhatsApp bot using Meta's WhatsApp Cloud API + Express (Node 18+)
+// Optional: set ANTHROPIC_API_KEY to answer free-form messages with Claude.
+//
+// Env vars:
+//   VERIFY_TOKEN     any string you choose (used when registering the webhook)
+//   WHATSAPP_TOKEN   permanent access token from Meta
+//   PHONE_NUMBER_ID  your WhatsApp phone number ID from Meta
+//   APP_SECRET       (recommended) Meta app secret, to verify signatures
+//   ANTHROPIC_API_KEY (optional)
+
+const express = require("express");
+const crypto = require("crypto");
+
+const {
+  VERIFY_TOKEN,
+  WHATSAPP_TOKEN,
+  PHONE_NUMBER_ID,
+  APP_SECRET,
+  ANTHROPIC_API_KEY,
+  PORT = 3000,
+} = process.env;
+
+const app = express();
+
+// ---- Away mode ----
+// AWAY_MODE=on forces away replies. Otherwise away = outside OPEN_HOUR..CLOSE_HOUR in TIMEZONE.
+const TIMEZONE = process.env.TIMEZONE || "UTC";
+const OPEN_HOUR = Number(process.env.OPEN_HOUR || 9);
+const CLOSE_HOUR = Number(process.env.CLOSE_HOUR || 17);
+const AWAY_MESSAGE =
+  process.env.AWAY_MESSAGE ||
+  "Thanks for your message! 🙏 I'm offline right now but I'll be back shortly. Please keep in touch and I'll reply as soon as I can.";
+const AWAY_COOLDOWN_MS = 12 * 60 * 60 * 1000; // don't repeat the notice to the same person for 12h
+const lastAwayNotice = new Map();
+
+function isAway() {
+  if ((process.env.AWAY_MODE || "").toLowerCase() === "on") return true;
+  const hour = Number(
+    new Intl.DateTimeFormat("en-GB", { hour: "numeric", hour12: false, timeZone: TIMEZONE }).format(new Date())
+  );
+  return hour < OPEN_HOUR || hour >= CLOSE_HOUR;
+}
+
+// Keep the raw body so we can verify Meta's signature
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+// 1) Webhook verification (Meta calls this once when you set the webhook)
+app.get("/webhook", (req, res) => {
+  const { "hub.mode": mode, "hub.verify_token": token, "hub.challenge": challenge } = req.query;
+  if (mode === "subscribe" && token === VERIFY_TOKEN) return res.status(200).send(challenge);
+  res.sendStatus(403);
+});
+
+// 2) Incoming messages
+app.post("/webhook", async (req, res) => {
+  if (APP_SECRET) {
+    const sig = req.get("x-hub-signature-256") || "";
+    const expected =
+      "sha256=" + crypto.createHmac("sha256", APP_SECRET).update(req.rawBody).digest("hex");
+    const ok =
+      sig.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+    if (!ok) return res.sendStatus(401);
+  }
+
+  res.sendStatus(200); // acknowledge fast; Meta retries if you're slow
+
+  try {
+    const messages = req.body?.entry?.[0]?.changes?.[0]?.value?.messages;
+    if (!messages) return; // status updates etc.
+    for (const msg of messages) {
+      if (isAway()) {
+        const last = lastAwayNotice.get(msg.from) || 0;
+        if (Date.now() - last > AWAY_COOLDOWN_MS) {
+          lastAwayNotice.set(msg.from, Date.now());
+          await sendText(msg.from, AWAY_MESSAGE);
+        }
+        continue;
+      }
+      if (msg.type !== "text") {
+        await sendText(msg.from, "I can only read text messages for now.");
+        continue;
+      }
+      const reply = await buildReply(msg.text.body);
+      await sendText(msg.from, reply);
+    }
+  } catch (err) {
+    console.error("Handler error:", err);
+  }
+});
+
+// ---- Bot logic: edit this part ----
+async function buildReply(text) {
+  const t = text.trim().toLowerCase();
+
+  if (["hi", "hello", "hey", "start"].includes(t)) {
+    return "Hi! 👋 I'm a bot. Type *help* to see what I can do.";
+  }
+  if (t === "help") {
+    return "Commands:\n• *hours* – opening hours\n• *contact* – how to reach us\n• anything else – I'll try to answer";
+  }
+  if (t === "hours") return "We're open Mon–Fri, 9am–5pm.";
+  if (t === "contact") return "Email us at hello@example.com";
+
+  if (ANTHROPIC_API_KEY) return askClaude(text);
+  return "Sorry, I didn't get that. Type *help* for options.";
+}
+
+async function askClaude(userText) {
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-5-5",
+      max_tokens: 400,
+      system: "You are a friendly WhatsApp assistant. Keep replies short and plain text.",
+      messages: [{ role: "user", content: userText }],
+    }),
+  });
+  const data = await r.json();
+  return data.content?.[0]?.text || "Sorry, something went wrong.";
+}
+
+async function sendText(to, body) {
+  const r = await fetch(`https://graph.facebook.com/v21.0/${PHONE_NUMBER_ID}/messages`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to,
+      type: "text",
+      text: { body },
+    }),
+  });
+  if (!r.ok) console.error("Send failed:", await r.text());
+}
+
+app.listen(PORT, () => console.log(`Bot listening on :${PORT}`));
